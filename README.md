@@ -29,6 +29,81 @@ model = model.to("vulkan")
 x = x.to("vulkan")
 ```
 
+## Faster torchvulkan for the BC-250 (fork)
+
+Stock torchvulkan works on the BC-250, but its fast kernels assume cooperative-matrix hardware this GPU doesn't have. My fork, [JesseCake/torchvulkan](https://github.com/JesseCake/torchvulkan) (`main`), adds work aimed at GPUs like this one. None of it is BC-250-specific, and the changes are being offered upstream in pieces.
+
+Measured on this board with Stable Diffusion 1.5 (fp16 UNet, rank-32 LoRA, batch 2, 512×512):
+
+| | CPU (fp32, 12 threads) | torchvulkan 0.3.3 | fork |
+|---|---|---|---|
+| UNet forward + backward | 21.0 s | 1.60 s | **0.89 s** |
+| LoRA training step | — | 1.91 s | **0.88 s** |
+| Denoising step (image generation) | — | 353 ms | **236 ms** |
+| VAE decode | — | 379 ms | **343 ms** |
+| [panorama-dream](https://github.com/JesseCake/panorama_dream): 40-update LoRA training | — | 2.02 s/update | **0.92 s/update** |
+| panorama-dream: 20-step image | — | 8.3 s | **6.3 s** |
+
+Training losses match stock torchvulkan (update 40: 0.0501 on both). The fork's UNet results are as close to the CPU's fp32 results as stock's are.
+
+What changed:
+
+- **CPU and GPU overlap.** Stock torchvulkan waited for the GPU after every batch of work, so the CPU and GPU took turns. This was the largest single gain.
+- **Optimizer and gradient clipping as a few kernels.** AdamW and `clip_grad_norm_` ran one or more kernels per parameter tensor (about 8,500 per step for a LoRA). They now run in a handful of dispatches.
+- **Matmul kernels without cooperative matrices:**
+  - a register-tiled fp32 kernel and a packed-fp16 kernel, which accumulates in fp32;
+  - K-splitting for short, deep products, including ones with a bias;
+  - a narrow tile for LoRA-rank products.
+- **Attention:**
+  - the packed fp16 kernels now cover any head size that's a multiple of 8, up to 128 (SD 1.5 uses 40, 80 and 160);
+  - the backward kernel no longer stalls on shared-memory bank conflicts.
+- **Tuning cache:** a saved choice is now re-timed when any kernel it chose among changes. Before, upgrading could leave you on a slow, stale choice without any warning.
+- **Smaller wins:** convolution, pooling, reductions and batch norm, plus emulated bf16.
+
+### Building the fork
+
+There are no prebuilt wheels, so build it into the venv you'll use. You need:
+
+- Python 3.11+;
+- a C++20 compiler (tested with g++ 15);
+- CMake 3.18+;
+- the Vulkan headers and `glslc` (Ubuntu: `libvulkan-dev glslc`);
+- [Slang](https://github.com/shader-slang/slang/releases), with `slangc` on `PATH` (tested with 2026.24.2).
+
+torch has to be in the venv before the build: torchvulkan compiles against it. Build without pip's build isolation, so it uses your CPU-only torch rather than downloading the CUDA one.
+
+```bash
+# Slang: unpack a release and put its bin/ on PATH
+export PATH=$HOME/opt/slang/bin:$PATH
+
+git clone --recursive https://github.com/JesseCake/torchvulkan
+python3 -m venv ~/.venvs/tvfork
+~/.venvs/tvfork/bin/pip install "torch==2.16.0" --index-url https://download.pytorch.org/whl/cpu
+~/.venvs/tvfork/bin/pip install scikit-build-core setuptools_scm ninja
+~/.venvs/tvfork/bin/pip install --no-build-isolation ./torchvulkan
+
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json
+~/.venvs/tvfork/bin/python tests/smoke.py
+```
+
+A full build compiles every shader, which takes a while. To build once and install the result into several venvs, use `pip wheel --no-deps --no-build-isolation -w dist ./torchvulkan` instead of the `pip install` line, then `pip install dist/torchvulkan-*.whl` in each venv. Each venv needs the same torch version the build used.
+
+### Using it with panorama-dream
+
+panorama-dream's `./setup.sh --backend vulkan` installs stock torchvulkan 0.3.3 into its venv. To switch that venv to the fork, install torch 2.16.0 (setup.sh already does) and the build tools into it, then build the fork into it. The example uses panorama-dream's default venv, `.venv` in its folder; if you used `--venv DIR`, use that path instead.
+
+```bash
+cd ~/panorama-dream
+export PATH=$HOME/opt/slang/bin:$PATH
+.venv/bin/pip install scikit-build-core setuptools_scm ninja
+.venv/bin/pip install --no-build-isolation --no-deps --force-reinstall ~/torchvulkan   # your clone of the fork
+.venv/bin/python -c "import torchvulkan; print(torchvulkan.__version__)"               # 0.3.4.dev..., not 0.3.3
+```
+
+Then run panorama-dream as usual (`.venv/bin/python -m panorama_dream --device vulkan ...`). The first training run or image at a new size takes about a minute longer than usual while it tunes kernels and compiles shaders. The results are cached in `~/.cache/torchvulkan`, so later runs start at full speed.
+
+To go back to stock: `.venv/bin/pip install --force-reinstall --no-deps torchvulkan==0.3.3`.
+
 ## What was actually needed on this board
 
 Short answer: **almost nothing BC-250-specific.** torchvulkan worked unmodified. Here's what mattered:
