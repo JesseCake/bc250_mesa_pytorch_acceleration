@@ -162,9 +162,11 @@ torchvulkan provides the GPU; torch's own CPU build is all it needs underneath.
 
 torchvulkan's fastest matmul, conv and attention kernels use `VK_KHR_cooperative_matrix`. RADV only exposes that on RDNA3 (GFX11) and later, so **the BC-250 doesn't get it**. torchvulkan falls back to its non-cooperative-matrix GPU kernels, which still run on the GPU, not the CPU. With `TORCHVULKAN_STRICT=1` (any CPU fallback becomes an error), everything below ran without errors.
 
-### 6. GPU clock governor (for speed, not correctness)
+### 6. GPU clock governor (speed, and correct results)
 
 The BC-250 needs a userspace GPU clock governor to reach full clocks. This board runs [cyan-skillfish-governor-smu](https://github.com/filippor/cyan-skillfish-governor/tree/smu). It ramps from 500 to its cap within about 150 ms of the GPU getting busy, and held its 2000 MHz cap for a full 2-minute training run (see below). Training works without it, but I didn't measure how much slower stock clocks are.
+
+**Check its voltage, especially with all 40 compute units on.** At the governor's default 960 mV at 2000 MHz, this board gave rare wrong results with nothing in the logs: about 3 in 110,000 operations on the fork, and stock torchvulkan gave a wrong result too when repeating image generation. After raising 2000 MHz to 1000 mV and 1850 MHz to 970 mV, the same tests found none. [How I found it, the settings and a test you can run](https://github.com/JesseCake/hermes_supernova_bc250#rare-wrong-results-finding-a-gpu-voltage-fault) are in my BC-250 setup guide.
 
 ## Results
 
