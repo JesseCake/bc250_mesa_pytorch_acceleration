@@ -217,6 +217,62 @@ The raw GEMM benchmark drew 150 W and hit 85 °C (edge sensor) within about 5 se
 - **Check for silent CPU fallback** with `TORCHVULKAN_STRICT=1` whenever you try a new model.
 - **onnxruntime has no Vulkan execution provider**, so ONNX-based parts of a pipeline (for example, openWakeWord feature extraction) still run on the CPU. Its WebGPU provider (Dawn, which uses Vulkan on Linux) might work but is untested.
 
+## Where this could go
+
+A cheap mining board can now train an image model and paint video with it. This is what that shows so far, and what might come next.
+
+### What works today
+
+Measured on one BC-250 with all 40 compute units on, using the [fork](#faster-torchvulkan-for-the-bc-250-fork) and [panorama-dream](https://github.com/JesseCake/panorama_dream):
+
+| Job | Result |
+|---|---|
+| Train a Stable Diffusion 1.5 style LoRA from 9 photos | 1800 updates in about 30 minutes |
+| GPU memory while training (batch of 2, 512×512) | about 10 GB |
+| Paint 15 seconds of video at 512×512 | about 50 minutes |
+| The same at 896×512, which is much sharper | about 90 minutes |
+
+It ran for hours at 80-86 °C without crashing, but only gave dependable results once the [GPU voltage was raised](#6-gpu-clock-governor-speed-and-correct-results).
+
+### Memory is the next limit, not speed
+
+The board has 16 GB for everything. Linux sees about 15 GB of it, and the training job above uses nearly 13 GB in total. These would free some up on a single board, cheapest first. **None has been tried here yet:**
+
+- **Gradient checkpointing** recalculates parts of each step instead of storing them. It usually saves a lot of memory and costs perhaps a third more time.
+- **A batch of 1 with gradient accumulation** has the same effect on learning as a batch of 2, one tile at a time.
+- **8-bit frozen weights.** Only the LoRA needs full precision while training. torchvulkan may not support the formats this needs.
+
+### What might fit
+
+Estimates, not tests:
+
+| Model | Making pictures | Training a LoRA |
+|---|---|---|
+| Stable Diffusion 1.5 | works | works |
+| SDXL at 1024×1024 | should fit | tight; would need checkpointing |
+| Flux and other ~12B models | only heavily quantised, and very slow | not on one board |
+
+### More than one board
+
+These boards are cheap enough to own two, and there are three quite different ways to use them:
+
+| Approach | What you gain | Catch |
+|---|---|---|
+| **A whole job on each** (one trains, one renders) | twice the work done | none, and it works today |
+| **Same model on both, averaging what they learn** | speed | a LoRA like ours shares about 76 MB per step. On gigabit Ethernet that takes about 0.7 s, against 0.9 s for the step itself. Sharing every 4 steps might reach about 1.7× |
+| **Half the model on each** | **memory: about 30 GB between them** | the boards take turns, so it isn't faster. Only a few MB crosses the network each time, so gigabit may be enough |
+
+The last one is the interesting one, as it's how big models could run on very cheap hardware. It isn't possible out of the box: `torch.distributed` is still on [torchvulkan's to-do list](https://github.com/zainsharief/torchvulkan#readme). A training script could pass the data between boards through the CPU by hand, using PyTorch's Gloo networking, which is included in the CPU build of PyTorch used here.
+
+llama.cpp can already split a language model over two machines with its RPC backend. I [tried it with a Jetson](https://github.com/JesseCake/hermes_supernova_bc250#things-i-tried-that-didnt-pay-off): it worked, but was slower than a smaller model on one board.
+
+### Good next steps
+
+1. Add gradient checkpointing to a real trainer and measure the memory it saves.
+2. Try SDXL: pictures first, then a LoRA.
+3. Split a model by hand over two boards and see what the network really costs.
+4. Run the [repeat test](https://github.com/JesseCake/hermes_supernova_bc250#rare-wrong-results-finding-a-gpu-voltage-fault) on more boards. Mine is only one, and nobody knows how common the voltage problem is.
+
 ## Not tested
 
 - torch < 2.15 / torchvulkan < 0.3.2
